@@ -2,7 +2,7 @@
     beA.expert AKTENEINSICHT CLIENT / EXPERIMENTAL
     ---------------------------------
     Demo script not intented for production
-    Version 1.0 / 12.06.2026
+    Version 1.1 / 18.06.2026
     (c) be next GmbH (Licence: GPL-2.0 & BSD-3-Clause)
     https://opensource.org/licenses/GPL-2.0
     https://opensource.org/licenses/BSD-3-Clause
@@ -12,7 +12,8 @@
             more info: https://bea.expert/api/
 
     1.0: initial version
-
+    1.1: Added pagination for overview to retrieve all documents, added support 
+         for downloading both ZIP and PDF files for all available documents.
 """
 import requests
 import base64
@@ -45,7 +46,7 @@ else :
     }
 
 # =========================================================================
-# API REQUEST WRAPPER
+# API REQUEST WRAPPER & HELPERS
 # =========================================================================
 def send_request(__req, __func):
     """
@@ -79,6 +80,55 @@ def check_error(response, step_name):
         print(f"Error during {step_name}: {response['error']}")
         sys.exit(1)
 
+def download_and_save_file(token, file_url, expected_ext, fallback_aktenzeichen):
+    """Helper to download and save files (ZIP or PDF), ensuring proper naming.
+       Skips download if the file already exists."""
+    
+    # Predict filename first to check if it exists locally
+    url_path = urllib.parse.urlparse(file_url).path
+    raw_basename = urllib.parse.unquote(os.path.basename(url_path))
+    
+    # Strip strictly invalid OS filename characters
+    invalid_chars = '<>:"/\\|?*'
+    clean_basename = ''.join(c for c in raw_basename if c not in invalid_chars)
+    
+    # Fallback naming if the filename is empty or unhelpful
+    if not clean_basename or clean_basename.lower().startswith("aktenuebersicht"):
+        safe_aktenzeichen = fallback_aktenzeichen.replace("/", "_").replace(" ", "_")
+        filename = f"Akte_{safe_aktenzeichen}{expected_ext}" 
+    else:
+        # Ensure the filename ends with the correct extension
+        filename = clean_basename if clean_basename.lower().endswith(expected_ext) else f"{clean_basename}{expected_ext}"
+
+    filepath = os.path.join(__current_path, filename)
+    
+    # Only download if the file does not already exist
+    if os.path.exists(filepath):
+        print(f"    -> File '{filename}' already exists locally. Skipping download.")
+        return token # Return unmodified token as no API call was made
+
+    # Proceed with download
+    download_payload = {
+        "token": token,
+        "url": file_url
+    }
+    
+    download_res = send_request(download_payload, "/bex_akt_download_file")
+    check_error(download_res, f"File download ({expected_ext})")
+
+    new_token = download_res.get("token")
+    b64_payload = download_res.get("payload")
+    
+    if b64_payload:
+        file_data = base64.b64decode(b64_payload)
+        with open(filepath, "wb") as f:
+            f.write(file_data)
+            
+        print(f"    -> Successfully downloaded and saved '{filename}' ({len(file_data)} bytes)")
+    else:
+        print(f"    -> Server returned success for {expected_ext} but payload was empty.")
+        
+    return new_token
 
 # =========================================================================
 # MAIN 
@@ -88,7 +138,7 @@ def main():
 
     if __config["SOFTWARETOKEN"]["B64"]=="":
         if not os.path.exists(__config["SOFTWARETOKEN"]["FILE"]):
-            print(f"File not found: {__config["SOFTWARETOKEN"]["FILE"]}")
+            print(f"File not found: {__config['SOFTWARETOKEN']['FILE']}")
             sys.exit(1)
             
         with open(__config["SOFTWARETOKEN"]["FILE"], "rb") as f:
@@ -122,90 +172,78 @@ def main():
 
 
     # =====================================================================
-    # STEP 2: FETCH OVERVIEW
+    # STEP 2: FETCH OVERVIEW (WITH PAGINATION)
     # =====================================================================
     print("\nSTEP 2: Fetching overview...")
     
-    overview_payload = {
-        "token": token,
-        "max_page_per_call": 20,  # Valid values: 5, 10, 20, 30, 50, 75
-        "current_page": 1         # The specific page you want to fetch
-    }
-    
-    overview_res = send_request(overview_payload, "/bex_akt_overview")
-    check_error(overview_res, "Overview fetch")
-    
-    token = overview_res.get("token")
-    server_msg = overview_res.get("message", "")
-    extracted_files = overview_res.get("data", [])
-    
-    curr_page = overview_res.get("current_page", 1)
-    total_pages = overview_res.get("total_pages", 1)
-    total_entries = overview_res.get("total_entries", 0)
-    
-    print(f"Overview Fetched Successfully!")
-    print(f" -> Server response: {server_msg}")
-    print(f" -> Page {curr_page} of {total_pages} (Total files: {total_entries})")
-    
-    file_path = os.path.join(__current_path, f"zip_downloads_page_{curr_page}.json")
-    with open(file_path, "w", encoding="utf-8") as json_file:
-        json.dump(extracted_files, json_file, indent=4, ensure_ascii=False)
+    all_extracted_files = []
+    current_page = 1
+    total_pages = 1 # Will be updated after the first API call
 
-    print(f" -> Saved JSON content to '{file_path}'")
-
-
-    # =====================================================================
-    # STEP 3: DOWNLOAD FIRST ZIP DOCUMENT (IF AVAILABLE)
-    # =====================================================================
-    if extracted_files and len(extracted_files) > 0:
-        print("\nSTEP 3: Downloading the first ZIP document...")
+    while current_page <= total_pages:
+        print(f" -> Fetching page {current_page}...")
+        overview_payload = {
+            "token": token,
+            "max_page_per_call": 20,
+            "current_page": current_page 
+        }
         
-        # Grab the first file from the JSON array --> FOR TEST PURPOSES
-        first_file = extracted_files[0]
-        file_url = first_file.get("zip_download_url")
-                
-        if file_url:
-            download_payload = {
-                "token": token,
-                "url": file_url
-            }
+        overview_res = send_request(overview_payload, "/bex_akt_overview")
+        check_error(overview_res, f"Overview fetch page {current_page}")
+        
+        # Token rotates on every call, we must catch the new one
+        token = overview_res.get("token")
+        
+        # Accumulate files from current page
+        page_files = overview_res.get("data", [])
+        all_extracted_files.extend(page_files)
+        
+        total_pages = overview_res.get("total_pages", 1)
+        current_page += 1
+
+    print(f"\nOverview Fetched Successfully!")
+    print(f" -> Total documents retrieved across all pages: {len(all_extracted_files)}")
+    
+    file_path = os.path.join(__current_path, "aktenuebersicht_komplett.json")
+    with open(file_path, "w", encoding="utf-8") as json_file:
+        json.dump(all_extracted_files, json_file, indent=4, ensure_ascii=False)
+
+    print(f" -> Saved complete JSON overview to '{file_path}'")
+
+
+    # =====================================================================
+    # STEP 3: DOWNLOAD FIRST ZIP AND PDF DOCUMENT
+    # =====================================================================
+    if all_extracted_files and len(all_extracted_files) > 0:
+        print(f"\nSTEP 3: Downloading documents (ZIP & PDF) for files...")
+        
+        for index, file_info in enumerate(all_extracted_files):
+            aktenzeichen = file_info.get("aktenzeichen", f"Unbekannt_{index}")
+            print(f"\n Processing [{index + 1}/{len(all_extracted_files)}] - Aktenzeichen: {aktenzeichen}")
             
-            download_res = send_request(download_payload, "/bex_akt_download_file")
-            check_error(download_res, "File download")
-
-            token = download_res.get("token")
-            b64_zip_payload = download_res.get("payload")
-            
-            if b64_zip_payload:
-
-                url_path = urllib.parse.urlparse(file_url).path
-                raw_basename = urllib.parse.unquote(os.path.basename(url_path))
-                
-                # Strip strictly invalid OS filename characters, but preserve valid UTF-8 (ä, ö, ü, ß, etc.)
-                invalid_chars = '<>:"/\\|?*'
-                clean_basename = ''.join(c for c in raw_basename if c not in invalid_chars)
-                
-                if not clean_basename or clean_basename == "aktenuebersicht":
-                    safe_aktenzeichen = first_file.get("aktenzeichen", "Unbekannt").replace("/", "_").replace(" ", "_")
-                    zip_filename = f"Akte_{safe_aktenzeichen}.zip" # Naming fallback
-                else:
-                    # Ensure the filename ends with .zip
-                    zip_filename = clean_basename if clean_basename.lower().endswith('.zip') else f"{clean_basename}.zip"
-
-                zip_data = base64.b64decode(b64_zip_payload)
-                zip_filepath = os.path.join(__current_path, zip_filename)
-                
-                with open(zip_filepath, "wb") as zip_file:
-                    zip_file.write(zip_data)
-                    
-                print(f"Successfully downloaded and saved '{zip_filename}' ({len(zip_data)} bytes)")
+            # 1. Download ZIP
+            zip_url = file_info.get("zip_download_url")
+            if zip_url:
+                token = download_and_save_file(token, zip_url, ".zip", aktenzeichen)
             else:
-                print("Server returned success but payload was empty.")
-        else:
-            print("First file entry does not contain a valid ZIP URL. Skipping download.")
+                print("    -> No ZIP URL found. Skipping ZIP.")
+
+            # 2. Download PDF
+            pdf_url = file_info.get("pdf_download_url")
+            if pdf_url:
+                token = download_and_save_file(token, pdf_url, ".pdf", aktenzeichen)
+            else:
+                print("    -> No PDF URL found. Skipping PDF.")
+                
+            # Demo break
+            print("\n    [DEMO MODE NOTICE]")
+            print("    -> The loop is stopping here because this is only a demo script.")
+            print("       It is not configured to perform automatic bulk downloads of all")
+            print("       productive documents in order to prevent excess server load.")
+            break
             
     else:
-        print("\nSTEP 3: No files available in the overview to download. Skipping download.")
+        print("\nSTEP 3: No files available in the overview. Skipping download.")
 
 
     # =====================================================================
