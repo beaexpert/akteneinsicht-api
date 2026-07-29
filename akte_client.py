@@ -2,7 +2,7 @@
     beA.expert AKTENEINSICHT CLIENT / EXPERIMENTAL
     ---------------------------------
     Demo script not intented for production
-    Version 1.1 / 18.06.2026
+    Version 1.2 / 29.07.2026
     (c) be next GmbH (Licence: GPL-2.0 & BSD-3-Clause)
     https://opensource.org/licenses/GPL-2.0
     https://opensource.org/licenses/BSD-3-Clause
@@ -14,6 +14,7 @@
     1.0: initial version
     1.1: Added pagination for overview to retrieve all documents, added support 
          for downloading both ZIP and PDF files for all available documents.
+    1.2: Added 2-step login procedure and configuration toggle.
 """
 import requests
 import base64
@@ -41,9 +42,16 @@ else :
             "B64":"....",
             "FILE":"....",
             "PWD":"....",
-            "SCHULUNG":False  # Change to True if you want to use the SPT environment
+            "SCHULUNG":False,
+            "USE_2_STEP_LOGIN":False # Set to False to use the legacy server-side signature login
         },
     }
+
+# Safe config retriever to handle both ConfigParser and Dictionary formats
+def get_config_bool(section, key, default=False):
+    if isinstance(__config, configparser.ConfigParser):
+        return __config.getboolean(section, key, fallback=default)
+    return __config.get(section, {}).get(key, default)
 
 # =========================================================================
 # API REQUEST WRAPPER & HELPERS
@@ -136,7 +144,7 @@ def download_and_save_file(token, file_url, expected_ext, fallback_aktenzeichen)
 def main():
     print("Starting Akteneinsicht Client ...")
 
-    if __config["SOFTWARETOKEN"]["B64"]=="":
+    if __config["SOFTWARETOKEN"].get("B64", "") == "":
         if not os.path.exists(__config["SOFTWARETOKEN"]["FILE"]):
             print(f"File not found: {__config['SOFTWARETOKEN']['FILE']}")
             sys.exit(1)
@@ -144,29 +152,77 @@ def main():
         with open(__config["SOFTWARETOKEN"]["FILE"], "rb") as f:
             token_b64 = base64.b64encode(f.read()).decode('ascii')
     else:
-        token_b64=__config["SOFTWARETOKEN"]["B64"]
+        token_b64 = __config["SOFTWARETOKEN"]["B64"]
 
-    if token_b64=="":
+    if token_b64 == "":
         print(f"Error: Token is empty!")
         sys.exit(1)
 
+    # Configuration toggles
+    is_schulung = get_config_bool('SOFTWARETOKEN', 'SCHULUNG', False)
+    use_2_step = get_config_bool('SOFTWARETOKEN', 'USE_2_STEP_LOGIN', False)
 
     # =====================================================================
     # STEP 1: LOGIN
     # =====================================================================
-    print("\nSTEP 1: Login...")
-    login_payload = {
-        "sw_token_b64": token_b64,
-        "sw_pin": __config["SOFTWARETOKEN"]["PWD"],
-        "schullung": __config.getboolean('SOFTWARETOKEN', 'SCHULUNG')
-    }
+    if not use_2_step:
+        print("\nSTEP 1: Login (Legacy Mode)...")
+        login_payload = {
+            "sw_token_b64": token_b64,
+            "sw_pin": __config["SOFTWARETOKEN"]["PWD"],
+            "schullung": is_schulung
+        }
 
-    login_res = send_request(login_payload, "/bex_akt_login")
-    check_error(login_res, "Login")
+        login_res = send_request(login_payload, "/bex_akt_login")
+        check_error(login_res, "Login")
 
-    token = login_res.get("token")
-    safe_id = login_res.get("safe-id")
-    total_entries = login_res.get("total_entries")
+        token = login_res.get("token")
+        safe_id = login_res.get("safe-id")
+        total_entries = login_res.get("total_entries")
+        
+    else:
+        print("\nSTEP 1: Login (2-Step Mode)...")
+        
+        # --- Step 1.1: Fetch Challenge ---
+        print(" -> Initiating login and fetching challenge (Step 1)...")
+        step1_payload = {
+            "schullung": is_schulung
+        }
+        step1_res = send_request(step1_payload, "/bex_akt_login_step1")
+        check_error(step1_res, "Login Step 1")
+        
+        step1_token = step1_res.get("step1_token")
+        challenge = step1_res.get("challenge")
+        
+        # --- Step 1.2: Local Client-Side Signature ---
+        print(" -> Signing challenge locally using bex_api...")
+        try:
+            import bex_api as bex
+        except ImportError:
+            print("Error: 'bex_api' module is required for local signing in 2-step mode but was not found.")
+            sys.exit(1)
+            
+        signature = bex.sign_cms_command_line_edition(
+            {"token_b64": token_b64, "sw_pin": __config["SOFTWARETOKEN"]["PWD"]}, 
+            challenge.encode("ascii")
+        )
+        if isinstance(signature, bytes):
+            signature = signature.decode('utf-8')
+            
+        # --- Step 1.3: Complete Login ---
+        print(" -> Submitting signed challenge to server (Step 2)...")
+        step2_payload = {
+            "step1_token": step1_token,
+            "signed_challenge": signature
+        }
+        
+        step2_res = send_request(step2_payload, "/bex_akt_login_step2")
+        check_error(step2_res, "Login Step 2")
+        
+        token = step2_res.get("token")
+        safe_id = step2_res.get("safe-id")
+        total_entries = step2_res.get("total_entries")
+
     print(f"Login successful! Safe-ID: {safe_id}")
     print(f"Total_entries: {total_entries}")
 
